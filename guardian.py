@@ -2,6 +2,7 @@ import yaml
 import csv
 import time
 import os
+import subprocess
 from datetime import datetime
 from netmiko import ConnectHandler
 from concurrent.futures import ThreadPoolExecutor
@@ -16,7 +17,10 @@ with open("inventory.yaml") as f:
 
 xyz = policy["npm_xyz"]
 poll_interval = policy["guardian"]["poll_interval"]
+max_heal_attempts = policy["guardian"]["max_heal_attempts"]
+
 csv_file = f"monitoring_log_{xyz}.csv"
+report_file = f"incident_report_{xyz}.md"
 
 devices = []
 login = inventory["all"]["vars"]
@@ -91,8 +95,7 @@ def check_loopback(conn):
         "show ip interface brief"
     )
 
-    lines = config.splitlines()
-    lines = [line.strip() for line in lines]
+    lines = [line.strip() for line in config.splitlines()]
 
     interface = next(
         (line.split() for line in brief.splitlines()
@@ -182,6 +185,46 @@ def poll_all():
         return list(pool.map(poll_device, devices))
 
 
+def run_ansible(hosts):
+    command = [
+        "ansible-playbook",
+        "-i", "inventory.yaml",
+        PLAYBOOK,
+        "--limit", ",".join(hosts)
+    ]
+
+    try:
+        p = subprocess.run(
+            command,
+            capture_output=True,
+            text=True,
+            timeout=300
+        )
+
+        if "PLAY RECAP" in p.stdout:
+            recap = "PLAY RECAP" + p.stdout.split(
+                "PLAY RECAP"
+            )[-1]
+        else:
+            recap = p.stdout
+
+        if p.stderr:
+            recap += "\n" + p.stderr
+
+        return p.returncode, recap
+
+    except subprocess.TimeoutExpired:
+        return -1, "Ansible timeout"
+
+    except OSError as e:
+        return -1, str(e)
+
+
+def write_report(message):
+    with open(report_file, "a") as f:
+        f.write(message + "\n")
+
+
 def main():
     fields = [
         "timestamp", "cycle", "device", "code",
@@ -193,6 +236,21 @@ def main():
         or os.path.getsize(csv_file) == 0
     )
 
+    incident_id = 0
+
+    if os.path.exists(report_file):
+        with open(report_file) as f:
+            incident_id = sum(
+                line.startswith("## Incident #")
+                for line in f
+            )
+
+    incident_open = False
+    attempts = 0
+    start_time = 0
+    escalated = False
+    previous_drift = set()
+
     with open(csv_file, "a", newline="") as f:
         writer = csv.DictWriter(f, fieldnames=fields)
 
@@ -200,7 +258,6 @@ def main():
             writer.writeheader()
 
         cycle = 0
-
         names = ", ".join(d["name"] for d in devices)
 
         print(
@@ -211,6 +268,7 @@ def main():
         try:
             while True:
                 cycle += 1
+
                 timestamp = datetime.now().strftime(
                     "%Y-%m-%d %H:%M:%S"
                 )
@@ -221,9 +279,13 @@ def main():
                 results = poll_all()
                 elapsed = time.monotonic() - start
 
+                drifted = []
+                unreachable = []
+                action = "NONE"
+                recovered = set()
+
                 for name, checks in results:
                     for check in checks:
-
                         status = check["status"]
 
                         if status == "COMPLIANT":
@@ -240,27 +302,156 @@ def main():
                                 f"actual {check['actual']}"
                             )
 
+                            drifted.append((name, check))
+
                         else:
                             print(
                                 f"[UNREACHABLE] {name}: "
                                 f"{check['actual']}"
                             )
 
-                        writer.writerow({
-                            "timestamp": timestamp,
-                            "cycle": cycle,
-                            "device": name,
-                            **check,
-                            "action": "NONE"
-                        })
-
-                f.flush()
+                            unreachable.append(name)
 
                 print(
                     f"polled {len(devices)} devices "
                     f"in {elapsed:.1f}s"
                 )
 
+                if drifted:
+                    if not incident_open:
+                        incident_id += 1
+                        incident_open = True
+                        attempts = 0
+                        escalated = False
+                        start_time = time.monotonic()
+                        previous_drift = set()
+
+                        write_report(
+                            f"\n## Incident #{incident_id} "
+                            f"- detected {timestamp}"
+                        )
+
+                        write_report(
+                            "| Device | Code | Item | Expected | Actual |"
+                        )
+
+                        write_report(
+                            "|---|---|---|---|---|"
+                        )
+
+                        for name, check in drifted:
+                            write_report(
+                                f"| {name} | {check['code']} | "
+                                f"{check['item']} | "
+                                f"{check['expected']} | "
+                                f"{check['actual']} |"
+                            )
+
+                    for name, check in drifted:
+                        previous_drift.add(
+                            (name, check["code"])
+                        )
+
+                    hosts = sorted({
+                        name for name, check in drifted
+                        if name not in unreachable
+                    })
+
+                    if hosts and attempts < max_heal_attempts:
+                        attempts += 1
+                        action = "TRIGGER_ANSIBLE"
+
+                        command = (
+                            f"ansible-playbook -i inventory.yaml "
+                            f"{PLAYBOOK} --limit {','.join(hosts)}"
+                        )
+
+                        print(
+                            f"[AUTO-HEAL] attempt "
+                            f"{attempts}/{max_heal_attempts}: "
+                            f"{command}"
+                        )
+
+                        exit_code, recap = run_ansible(hosts)
+
+                        print(recap)
+                        print(f"Exit code: {exit_code}")
+
+                        write_report(
+                            f"\n### Remediation attempt {attempts}"
+                        )
+
+                        write_report(f"`{command}`")
+                        write_report(f"Exit code: {exit_code}")
+                        write_report("```")
+                        write_report(recap)
+                        write_report("```")
+
+                    elif attempts >= max_heal_attempts:
+                        action = "ESCALATE_HUMAN"
+
+                        print(
+                            "[ESCALATE] auto-heal limit reached, "
+                            "waiting for a human"
+                        )
+
+                        if not escalated:
+                            write_report(
+                                f"\n### Escalation ({timestamp})"
+                            )
+
+                            write_report(
+                                f"Still drifting after "
+                                f"{attempts} remediation attempts."
+                            )
+
+                            escalated = True
+
+                elif incident_open and not unreachable:
+                    recover_time = time.monotonic() - start_time
+                    recovered = previous_drift.copy()
+
+                    print(
+                        f"[RECOVERED] incident #{incident_id} closed, "
+                        f"time to recover {recover_time:.1f}s"
+                    )
+
+                    write_report(
+                        f"\n### Verified recovered ({timestamp})"
+                    )
+
+                    write_report(
+                        f"Time to recover: {recover_time:.1f} s "
+                        f"after {attempts} attempt(s)."
+                    )
+
+                    incident_open = False
+                    attempts = 0
+                    escalated = False
+                    previous_drift.clear()
+
+                for name, checks in results:
+                    for check in checks:
+                        row_action = "NONE"
+
+                        if check["status"] == "DRIFT":
+                            row_action = action
+
+                        elif (
+                            check["status"] == "COMPLIANT"
+                            and (name, check["code"]) in recovered
+                        ):
+                            row_action = "VERIFIED_RECOVERED"
+
+                        writer.writerow({
+                            "timestamp": timestamp,
+                            "cycle": cycle,
+                            "device": name,
+                            **check,
+                            "action": row_action
+                        })
+
+                f.flush()
                 time.sleep(poll_interval)
 
         except KeyboardInterrupt:
